@@ -112,6 +112,84 @@ export async function getProjectTaskDependencies() {
     }
 }
 
+export async function getProjectTeamMembers() {
+    try {
+        const accessToken = await getToken();
+        ensureScope(`https://${
+      import.meta.env.VITE_MICROSOFT_DYNAMICS_ORG_ID
+    }.api.crm4.dynamics.com/.default`);
+        if (!accessToken) {
+            throw new Error('Access token is missing');
+        }
+
+        const projectId = import.meta.env.VITE_MSDYN_PROJECT_ID;
+        const apiUrl = `https://${
+      import.meta.env.VITE_MICROSOFT_DYNAMICS_ORG_ID
+    }.api.crm4.dynamics.com/api/data/v9.1/msdyn_projectteams?$select=msdyn_projectteamid,msdyn_name,_msdyn_project_value,_msdyn_bookableresourceid_value&$filter=_msdyn_project_value%20eq%20${projectId}`;
+
+        const response = await fetch(apiUrl, {
+            method  : 'GET',
+            headers : {
+                'Authorization'    : `Bearer ${accessToken}`,
+                'OData-MaxVersion' : '4.0',
+                'OData-Version'    : '4.0',
+                'Accept'           : 'application/json',
+                'Content-Type'     : 'application/json'
+            }
+        });
+
+        if (!response.ok) {
+            throw new Error(`HTTP error! status: ${response.status}`);
+        }
+
+        const data = await response.json();
+        return data.value;
+    }
+    catch (error) {
+        console.error('Error fetching project team members:', error);
+        throw error;
+    }
+}
+
+export async function getProjectResourceAssignments() {
+    try {
+        const accessToken = await getToken();
+        ensureScope(`https://${
+      import.meta.env.VITE_MICROSOFT_DYNAMICS_ORG_ID
+    }.api.crm4.dynamics.com/.default`);
+        if (!accessToken) {
+            throw new Error('Access token is missing');
+        }
+
+        const projectId = import.meta.env.VITE_MSDYN_PROJECT_ID;
+        const apiUrl = `https://${
+      import.meta.env.VITE_MICROSOFT_DYNAMICS_ORG_ID
+    }.api.crm4.dynamics.com/api/data/v9.1/msdyn_resourceassignments?$select=msdyn_resourceassignmentid,msdyn_name,_msdyn_projectid_value,_msdyn_projectteamid_value,_msdyn_taskid_value,msdyn_effort,msdyn_plannedwork&$filter=_msdyn_projectid_value%20eq%20${projectId}`;
+
+        const response = await fetch(apiUrl, {
+            method  : 'GET',
+            headers : {
+                'Authorization'    : `Bearer ${accessToken}`,
+                'OData-MaxVersion' : '4.0',
+                'OData-Version'    : '4.0',
+                'Accept'           : 'application/json',
+                'Content-Type'     : 'application/json'
+            }
+        });
+
+        if (!response.ok) {
+            throw new Error(`HTTP error! status: ${response.status}`);
+        }
+
+        const data = await response.json();
+        return data.value;
+    }
+    catch (error) {
+        console.error('Error fetching project resource assignments:', error);
+        throw error;
+    }
+}
+
 export async function createProjectTask(projectId, projectBucketId, operationSetId, record, msdyn_displaysequence) {
     const accessToken = await getToken();
     ensureScope(`https://${import.meta.env.VITE_MICROSOFT_DYNAMICS_ORG_ID}.api.crm4.dynamics.com/.default`);
@@ -337,6 +415,116 @@ export async function deleteProjectTask(operationSetId, recordId) {
 
     const payload = {
         'EntityLogicalName' : 'msdyn_projecttask',
+        'RecordId'          : recordId,
+        'OperationSetId'    : operationSetId
+    };
+
+    const response = await fetch(apiUrl, {
+        method  : 'POST',
+        headers : {
+            'Authorization'    : `Bearer ${accessToken}`,
+            'OData-MaxVersion' : '4.0',
+            'OData-Version'    : '4.0',
+            'Accept'           : 'application/json',
+            'Content-Type'     : 'application/json'
+        },
+        body : JSON.stringify(payload)
+    });
+
+    if (!response.ok) {
+        throw new Error(`HTTP error! status: ${response.status}`);
+    }
+
+    const data = await response.json();
+    return data;
+}
+
+function getModelId(value) {
+    return value?.id ?? value;
+}
+
+function getAssignmentTaskId(record) {
+    return record.taskId ??
+        record.eventId ??
+        getModelId(record.event) ??
+        record.data?.taskId ??
+        record.data?.eventId ??
+        getModelId(record.data?.event);
+}
+
+function getAssignmentProjectTeamId(record) {
+    return record.projectTeamId ??
+        record.resourceId ??
+        getModelId(record.resource) ??
+        record.data?.projectTeamId ??
+        record.data?.resourceId ??
+        getModelId(record.data?.resource);
+}
+
+function getAssignmentName(record, taskId, projectTeamId) {
+    const taskName = record.event?.name ?? record.data?.event?.name ?? taskId;
+    const resourceName = record.resource?.name ?? record.data?.resource?.name ?? projectTeamId;
+
+    return `${taskName} - ${resourceName}`;
+}
+
+export async function createResourceAssignment(projectId, operationSetId, record) {
+    const accessToken = await getToken();
+    ensureScope(`https://${import.meta.env.VITE_MICROSOFT_DYNAMICS_ORG_ID}.api.crm4.dynamics.com/.default`);
+    if (!accessToken) {
+        throw new Error('Access token is missing');
+    }
+
+    const taskId = getAssignmentTaskId(record);
+    const projectTeamId = getAssignmentProjectTeamId(record);
+
+    if (!taskId || !projectTeamId) {
+        throw new Error('Resource assignment is missing a task or project team member id');
+    }
+
+    const apiUrl = `https://${import.meta.env.VITE_MICROSOFT_DYNAMICS_ORG_ID}.api.crm4.dynamics.com/api/data/v9.1/msdyn_PssCreateV1`;
+    const payload = {
+        'Entity' : {
+            '@odata.type'                    : 'Microsoft.Dynamics.CRM.msdyn_resourceassignment',
+            'msdyn_name'                     : getAssignmentName(record, taskId, projectTeamId),
+            'msdyn_projectid@odata.bind'     : `msdyn_projects(${projectId})`,
+            'msdyn_taskid@odata.bind'        : `msdyn_projecttasks(${taskId})`,
+            'msdyn_projectteamid@odata.bind' : `msdyn_projectteams(${projectTeamId})`
+        },
+        'OperationSetId' : operationSetId
+    };
+
+    const response = await fetch(apiUrl, {
+        method  : 'POST',
+        headers : {
+            'Authorization'    : `Bearer ${accessToken}`,
+            'OData-MaxVersion' : '4.0',
+            'OData-Version'    : '4.0',
+            'Accept'           : 'application/json',
+            'Content-Type'     : 'application/json'
+        },
+        body : JSON.stringify(payload)
+    });
+
+    if (!response.ok) {
+        throw new Error(`HTTP error! status: ${response.status}`);
+    }
+
+    const data = await response.json();
+    return data;
+}
+
+export async function deleteResourceAssignment(recordId, operationSetId) {
+    const accessToken = await getToken();
+    ensureScope(`https://${import.meta.env.VITE_MICROSOFT_DYNAMICS_ORG_ID}.api.crm4.dynamics.com/.default`);
+    if (!accessToken) {
+        throw new Error('Access token is missing');
+    }
+
+    const apiUrl = `https://${import.meta.env.VITE_MICROSOFT_DYNAMICS_ORG_ID}.api.crm4.dynamics.com/api/data/v9.1/msdyn_PssDeleteV1`;
+
+    const payload = {
+        'EntityLogicalName' : 'msdyn_resourceassignment',
         'RecordId'          : recordId,
         'OperationSetId'    : operationSetId
     };

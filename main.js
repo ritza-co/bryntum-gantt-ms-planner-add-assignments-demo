@@ -1,7 +1,23 @@
 import { Gantt } from '@bryntum/gantt';
 import '@bryntum/gantt/gantt.stockholm.css';
 import { signIn } from './auth.js';
-import { abandonOperationSet, createOperationSet, createProjectTask, createProjectTaskDependency, deleteProjectTask, deleteProjectTaskDependency, executeOperationSet, getProjectTaskDependencies, getProjectTasks, updateProjectTask, waitForOperationSetCompletion } from './crudFunctions.js';
+import {
+    abandonOperationSet,
+    createOperationSet,
+    createProjectTask,
+    createProjectTaskDependency,
+    createResourceAssignment,
+    deleteProjectTask,
+    deleteProjectTaskDependency,
+    deleteResourceAssignment,
+    executeOperationSet,
+    getProjectResourceAssignments,
+    getProjectTaskDependencies,
+    getProjectTasks,
+    getProjectTeamMembers,
+    updateProjectTask,
+    waitForOperationSetCompletion
+} from './crudFunctions.js';
 import CustomTaskModel from './lib/CustomTaskModel.js';
 
 const signInLink = document.getElementById('signin');
@@ -9,6 +25,8 @@ const signInLink = document.getElementById('signin');
 let disableCreate = false;
 let disableDelete = false;
 let disableUpdate = false;
+let disableAssignmentUpdate = false;
+let isLoadingProjectData = false;
 
 const gantt = new Gantt({
     appendTo   : 'gantt',
@@ -16,13 +34,39 @@ const gantt = new Gantt({
     timeZone   : 'UTC',
     date       : new Date(2024, 10, 1),
     project    : {
-        taskModelClass : CustomTaskModel,
-        taskStore      : {
+        autoSetConstraints : true,
+        taskModelClass     : CustomTaskModel,
+        taskStore          : {
             transformFlatData : true,
             modelClass        : CustomTaskModel
         },
         writeAllFields : true
     },
+    columns : [
+        { type : 'name', width : 280 },
+        {
+            type        : 'resourceassignment',
+            text        : 'Assigned',
+            width       : 220,
+            showAvatars : false,
+            itemTpl     : assignment => assignment.resourceName,
+            editor      : {
+                chipView : {
+                    itemTpl : assignment => assignment.resourceName
+                },
+                picker : {
+                    selectionMode : {
+                        multiSelect  : true,
+                        showCheckAll : false
+                    },
+                    unitsColumn : {
+                        hidden : true,
+                        editor : false
+                    }
+                }
+            }
+        }
+    ],
     features : {
         taskMenu : {
             items : {
@@ -52,6 +96,7 @@ const gantt = new Gantt({
     },
     listeners : {
         dataChange : function(event) {
+            if (isLoadingProjectData) return;
             updateMicrosoftProject(event);
         },
         cellClick : function({ target }) {
@@ -78,9 +123,18 @@ async function displayUI() {
     try {
         const projectTasksPromise = getProjectTasks();
         const getProjectDependenciesPromise = getProjectTaskDependencies();
-        const [projectTasks, projectDependencies] = await Promise.all([
+        const projectTeamMembersPromise = getProjectTeamMembers();
+        const projectResourceAssignmentsPromise = getProjectResourceAssignments();
+        const [
+            projectTasks,
+            projectDependencies,
+            projectTeamMembers,
+            projectResourceAssignments
+        ] = await Promise.all([
             projectTasksPromise,
-            getProjectDependenciesPromise
+            getProjectDependenciesPromise,
+            projectTeamMembersPromise,
+            projectResourceAssignmentsPromise
         ]);
 
         const ganttTasks = [];
@@ -110,7 +164,6 @@ async function displayUI() {
             });
         });
         ganttTasks.sort((a, b) => a.msdyn_displaysequence - b.msdyn_displaysequence);
-        gantt.project.tasks = ganttTasks;
 
         const ganttDependencies = [];
         projectDependencies.forEach((dep) => {
@@ -120,10 +173,36 @@ async function displayUI() {
                 to   : dep._msdyn_successortask_value
             });
         });
-        gantt.project.dependencies = ganttDependencies;
+
+        const ganttResources = projectTeamMembers.map((teamMember) => ({
+            id   : teamMember.msdyn_projectteamid,
+            name : teamMember.msdyn_name
+        }));
+
+        const taskIds = new Set(ganttTasks.map((task) => task.id));
+        const resourceIds = new Set(ganttResources.map((resource) => resource.id));
+        const ganttAssignments = projectResourceAssignments
+            .filter((assignment) => taskIds.has(assignment._msdyn_taskid_value) && resourceIds.has(assignment._msdyn_projectteamid_value))
+            .map((assignment) => ({
+                id       : assignment.msdyn_resourceassignmentid,
+                event    : assignment._msdyn_taskid_value,
+                resource : assignment._msdyn_projectteamid_value,
+                units    : 100
+            }));
+
+        isLoadingProjectData = true;
+        await gantt.project.loadInlineData({
+            tasksData        : ganttTasks,
+            dependenciesData : ganttDependencies,
+            resourcesData    : ganttResources,
+            assignmentsData  : ganttAssignments
+        });
     }
     catch (error) {
         console.error('Error:', error);
+    }
+    finally {
+        isLoadingProjectData = false;
     }
 }
 
@@ -178,6 +257,115 @@ function getSubtaskBoundaries(parentTask, record) {
     }
 
     return { prevSeq, nextSeq };
+}
+
+function getCreatedRecordId(createResponse) {
+    return JSON.parse(createResponse.OperationSetResponse)['<OperationSetResponses>k__BackingField'][3].Value;
+}
+
+function isGeneratedRecord(record) {
+    return record.isPhantom || `${record.id}`.startsWith('_generated');
+}
+
+function getChangedRecords(record, records) {
+    return (records?.length ? records : [record]).filter(Boolean);
+}
+
+function isUnitsOnlyChange(record) {
+    const modified = record.meta?.modified || {};
+    const modifiedFields = Object.keys(modified);
+
+    return modifiedFields.length > 0 && modifiedFields.every((field) => field === 'units');
+}
+
+async function createSyncedResourceAssignment(record) {
+    let operationSetId = '';
+    const projectId = import.meta.env.VITE_MSDYN_PROJECT_ID;
+    const description = 'Create operation set for new project resource assignment';
+
+    try {
+        gantt.maskBody('Creating assignment...');
+        operationSetId = await createOperationSet(projectId, description);
+        const createResourceAssignmentResponse = await createResourceAssignment(projectId, operationSetId, record);
+        const newId = getCreatedRecordId(createResourceAssignmentResponse);
+
+        await executeOperationSet(operationSetId);
+        disableAssignmentUpdate = true;
+        gantt.project.assignmentStore.applyChangeset({
+            updated : [
+                {
+                    $PhantomId : record.id,
+                    id         : newId
+                }
+            ]
+        });
+        setTimeout(() => {
+            disableAssignmentUpdate = false;
+        }, 600);
+        await waitForOperationSetCompletion(operationSetId, 'assignment');
+    }
+    catch (error) {
+        if (operationSetId) {
+            await abandonOperationSet(operationSetId);
+        }
+        console.error('Error:', error);
+    }
+    finally {
+        gantt.unmaskBody();
+    }
+}
+
+async function replaceSyncedResourceAssignment(record) {
+    let operationSetId = '';
+    const oldRecordId = record.id;
+    const projectId = import.meta.env.VITE_MSDYN_PROJECT_ID;
+    const description = 'Operation set for updating a project resource assignment: delete old and create new';
+
+    try {
+        gantt.maskBody('Updating assignment...');
+        operationSetId = await createOperationSet(projectId, description);
+        await deleteResourceAssignment(oldRecordId, operationSetId);
+        const createResourceAssignmentResponse = await createResourceAssignment(projectId, operationSetId, record);
+        const newId = getCreatedRecordId(createResourceAssignmentResponse);
+
+        await executeOperationSet(operationSetId);
+        disableAssignmentUpdate = true;
+        record.id = newId;
+        record.commit();
+        setTimeout(() => {
+            disableAssignmentUpdate = false;
+        }, 600);
+        await waitForOperationSetCompletion(operationSetId, 'assignment');
+    }
+    catch (error) {
+        if (operationSetId) {
+            await abandonOperationSet(operationSetId);
+        }
+        console.error('Error:', error);
+    }
+    finally {
+        gantt.unmaskBody();
+    }
+}
+
+async function deleteSyncedResourceAssignment(record) {
+    if (isGeneratedRecord(record)) return;
+
+    let operationSetId = '';
+    const projectId = import.meta.env.VITE_MSDYN_PROJECT_ID;
+    const description = 'Create operation set for deleting project resource assignment';
+
+    try {
+        operationSetId = await createOperationSet(projectId, description);
+        await deleteResourceAssignment(record.id, operationSetId);
+        await executeOperationSet(operationSetId);
+    }
+    catch (error) {
+        if (operationSetId) {
+            await abandonOperationSet(operationSetId);
+        }
+        console.error('Error:', error);
+    }
 }
 
 async function updateMicrosoftProject({ action, record, store, records }) {
@@ -407,5 +595,34 @@ async function updateMicrosoftProject({ action, record, store, records }) {
                 }
             }
         });
+    }
+    if (storeId === 'assignments') {
+        if (disableAssignmentUpdate) return;
+
+        const changedRecords = getChangedRecords(record, records);
+
+        for (const assignmentRecord of changedRecords) {
+            if (action === 'add') {
+                if (isGeneratedRecord(assignmentRecord)) {
+                    await createSyncedResourceAssignment(assignmentRecord);
+                }
+            }
+
+            if (action === 'update') {
+                if (isGeneratedRecord(assignmentRecord)) {
+                    await createSyncedResourceAssignment(assignmentRecord);
+                }
+                else if (isUnitsOnlyChange(assignmentRecord)) {
+                    continue;
+                }
+                else {
+                    await replaceSyncedResourceAssignment(assignmentRecord);
+                }
+            }
+
+            if (action === 'remove') {
+                await deleteSyncedResourceAssignment(assignmentRecord);
+            }
+        }
     }
 }
